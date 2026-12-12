@@ -1133,7 +1133,7 @@ const categories = ['ALL', 'GENTS', 'LADIES', 'WEDDING SET', 'SILVER COLLECTION'
 // Sub-categories per main collection
 const subCategories = {
   'GENTS': ['ALL', 'RINGS', 'CHAINS', 'BRACELETS', 'LOCKETS'],
-  'LADIES': ['ALL', 'BANGLES', 'RINGS', 'NECKLACES', 'BRACELETS', 'EARRINGS'],
+  'LADIES': ['ALL', 'BANGLES', 'SHORT MANGALSUTRA', 'LONG MANGALSUTRA', 'RINGS', 'NECKLACES', 'BRACELETS', 'EARRINGS'],
   'WEDDING SET': ['ALL'],
   'SILVER COLLECTION': ['ALL', 'SILVER CHAIN', 'SILVER BRACELETS', 'PAYAL', 'CHALLA', 'SILVER UTENSILS']
 };
@@ -1843,7 +1843,7 @@ export default function Home() {
 
         const { error: saveJsonErr } = await supabase.storage
           .from('payment_screenshots')
-          .upload('custom_products.json', jsonUploadBlob, { upsert: true, contentType: 'application/json' });
+          .upload('custom_products.json', jsonUploadBlob, { upsert: true, cacheControl: '0', contentType: 'application/json' });
 
         if (saveJsonErr) {
           console.warn("Could not sync to Supabase custom_products.json:", saveJsonErr);
@@ -2034,13 +2034,15 @@ export default function Home() {
     if (activeSubCategory !== 'ALL') {
       base = base.filter(p => {
         let sub = (p.subCategory || p.sub_category || '').trim().toUpperCase();
-        const titleUpper = (p.title || '').toUpperCase();
-        if (titleUpper.includes('BANGLE') || titleUpper.includes('GBN')) {
-          sub = 'BANGLES';
-        } else if (titleUpper.includes('SHORT MANGALSUTRA') || titleUpper.includes('GMS')) {
-          sub = 'SHORT MANGALSUTRA';
-        } else if (titleUpper.includes('LONG MANGALSUTRA') || titleUpper.includes('GGT')) {
-          sub = 'LONG MANGALSUTRA';
+        if (!sub || sub === 'ALL') {
+          const titleUpper = (p.title || '').toUpperCase();
+          if (titleUpper.includes('BANGLE') || titleUpper.includes('GBN')) {
+            sub = 'BANGLES';
+          } else if (titleUpper.includes('SHORT MANGALSUTRA') || titleUpper.includes('GMS')) {
+            sub = 'SHORT MANGALSUTRA';
+          } else if (titleUpper.includes('LONG MANGALSUTRA') || titleUpper.includes('GGT')) {
+            sub = 'LONG MANGALSUTRA';
+          }
         }
         return sub === activeSubCategory;
       });
@@ -2937,6 +2939,8 @@ export default function Home() {
                     </optgroup>
                     <optgroup label="Ladies Collection">
                       <option>Ladies - Bangles</option>
+                      <option>Ladies - Short Mangalsutra</option>
+                      <option>Ladies - Long Mangalsutra</option>
                       <option>Ladies - Rings</option>
                       <option>Ladies - Necklaces</option>
                       <option>Ladies - Bracelets</option>
