@@ -1242,6 +1242,33 @@ const getProductPricing = (product) => {
   };
 };
 
+// Shared helper to fetch custom_products.json from Supabase bypassing CDN/browser cache
+const fetchCustomProductsJson = async () => {
+  try {
+    const { data: pubData } = supabase.storage
+      .from('payment_screenshots')
+      .getPublicUrl('custom_products.json');
+    if (pubData?.publicUrl) {
+      const res = await fetch(`${pubData.publicUrl}?t=${Date.now()}`, { cache: 'no-store' });
+      if (res.ok) {
+        const parsed = await res.json();
+        if (Array.isArray(parsed)) return parsed;
+      }
+    }
+  } catch (pubErr) {
+    console.warn("Public URL fetch for custom_products.json failed, trying storage download:", pubErr);
+  }
+  const { data: sData, error: sError } = await supabase.storage
+    .from('payment_screenshots')
+    .download('custom_products.json');
+  if (!sError && sData) {
+    const sText = await sData.text();
+    const parsed = JSON.parse(sText || '[]');
+    if (Array.isArray(parsed)) return parsed;
+  }
+  return [];
+};
+
 export default function Home() {
   const [activeSlide, setActiveSlide] = useState(0);
   const [isMobile, setIsMobile] = useState(false);
@@ -1667,21 +1694,13 @@ export default function Home() {
       // Fetch products stored in Supabase Storage custom_products.json
       let storageProds = [];
       try {
-        const { data: sData, error: sError } = await supabase.storage
-          .from('payment_screenshots')
-          .download('custom_products.json');
-        if (!sError && sData) {
-          const sText = await sData.text();
-          const parsed = JSON.parse(sText || '[]');
-          if (Array.isArray(parsed)) {
-            storageProds = parsed.map(p => ({
-              ...p,
-              subCategory: p.subCategory || p.sub_category || 'ALL',
-              earringType: p.earringType || p.earring_type || 'ALL',
-              url: p.url || p.image_url
-            }));
-          }
-        }
+        const parsed = await fetchCustomProductsJson();
+        storageProds = parsed.map(p => ({
+          ...p,
+          subCategory: p.subCategory || p.sub_category || 'ALL',
+          earringType: p.earringType || p.earring_type || 'ALL',
+          url: p.url || p.image_url
+        }));
       } catch (stErr) {
         console.warn("Supabase custom_products.json load bypassed:", stErr);
       }
@@ -1828,15 +1847,7 @@ export default function Home() {
 
       // 3. Save product metadata directly in Supabase Storage custom_products.json
       try {
-        let existingProducts = [];
-        const { data: jsonBlob, error: jsonErr } = await supabase.storage
-          .from('payment_screenshots')
-          .download('custom_products.json');
-
-        if (!jsonErr && jsonBlob) {
-          const text = await jsonBlob.text();
-          try { existingProducts = JSON.parse(text || '[]'); } catch (pe) { existingProducts = []; }
-        }
+        const existingProducts = await fetchCustomProductsJson();
 
         const updatedProducts = [newProduct, ...existingProducts.filter(p => p.id !== newProduct.id)];
         const jsonUploadBlob = new Blob([JSON.stringify(updatedProducts, null, 2)], { type: 'application/json' });
