@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { Link } from 'react-router-dom';
 import { supabase } from '../lib/supabase';
 import heic2any from 'heic2any';
@@ -973,6 +973,46 @@ const fetchCustomProductsJson = async () => {
   return [];
 };
 
+// IST calendar date key (YYYY-MM-DD) so the showcase rotates daily
+const getTodayDateKey = () => {
+  try {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Kolkata',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit'
+    }).format(new Date());
+  } catch {
+    return new Date().toISOString().slice(0, 10);
+  }
+};
+
+const hashSeedString = (str) => {
+  let h = 2166136261;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+};
+
+// Deterministic Fisher-Yates shuffle seeded by daily date + live gold/silver rates
+const shuffleWithSeed = (items, seedString) => {
+  const arr = [...items];
+  let state = hashSeedString(seedString) || 1;
+  const nextRand = () => {
+    state = (state + 0x6D2B79F5) >>> 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(nextRand() * (i + 1));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr;
+};
+
 export default function Home() {
   const [activeSlide, setActiveSlide] = useState(0);
   const [isMobile, setIsMobile] = useState(false);
@@ -994,7 +1034,7 @@ export default function Home() {
   const [activeCategory, setActiveCategory] = useState('LADIES');
   const [activeSubCategory, setActiveSubCategory] = useState('BANGLES');
   const [activeEarringType, setActiveEarringType] = useState('ALL');
-  const [visibleCount, setVisibleCount] = useState(16);
+  const [visibleCount, setVisibleCount] = useState(24);
   const [isMenuOpen, setIsMenuOpen] = useState(false);
   const [lightboxProduct, setLightboxProduct] = useState(null);
   const [dbProducts, setDbProducts] = useState([]);
@@ -1371,7 +1411,25 @@ export default function Home() {
     const fetchRatesAndProducts = async () => {
       const { data, error } = await supabase.from('hardik_rates').select('*').order('id', { ascending: false }).limit(1);
       if (data && data.length > 0 && !error) {
-        setGoldRates(prev => ({ hide24k: true, ...prev, ...data[0] }));
+        setGoldRates(prev => {
+          const remote = data[0];
+          const ratesChanged =
+            Number(prev.gold24k) !== Number(remote.gold24k) ||
+            Number(prev.gold22k) !== Number(remote.gold22k) ||
+            Number(prev.gold18k) !== Number(remote.gold18k) ||
+            Number(prev.silver) !== Number(remote.silver) ||
+            (remote.updated_at && prev.updated_at !== remote.updated_at);
+          const merged = { hide24k: true, ...prev, ...remote };
+          if (ratesChanged) {
+            delete merged.rateUpdatedNonce;
+          }
+          try {
+            localStorage.setItem('HARDIK_gold_rates', JSON.stringify(merged));
+          } catch {
+            // ignore storage errors
+          }
+          return merged;
+        });
       } else {
         console.error("Error fetching live public rates:", error);
       }
@@ -1468,6 +1526,7 @@ export default function Home() {
     setActiveCategory(cat);
     setActiveSubCategory('ALL');
     setActiveEarringType('ALL');
+    setVisibleCount(24);
     const element = document.getElementById('showcase');
     if (element) {
       element.scrollIntoView({ behavior: 'smooth' });
@@ -1477,6 +1536,7 @@ export default function Home() {
   const handleSubCategoryClick = (sub) => {
     setActiveSubCategory(sub);
     setActiveEarringType('ALL'); // reset earring type when changing sub-cat
+    setVisibleCount(24);
   };
 
   const handleGoToMainAdmin = () => {
@@ -1687,10 +1747,13 @@ export default function Home() {
       gold18k: Number(temp18k),
       silver: Number(tempSilver),
       hide24k: tempHide24k,
-      lastUpdated: now
+      lastUpdated: now,
+      updatedAt: Date.now(),
+      rateUpdatedNonce: Date.now()
     };
 
     setGoldRates(newRates);
+    setVisibleCount(24);
     localStorage.setItem('HARDIK_gold_rates', JSON.stringify(newRates));
 
     try {
@@ -1741,9 +1804,16 @@ export default function Home() {
     setErrorMsg('');
   };
 
+  const todayDateKey = getTodayDateKey();
+  const showcaseSeed = `${todayDateKey}-${goldRates.gold24k || 0}-${goldRates.gold22k || 0}-${goldRates.gold18k || 0}-${goldRates.silver || 0}-${goldRates.updated_at || goldRates.rateUpdatedNonce || ''}`;
+
+  const shuffledCombinedProducts = useMemo(() => {
+    return shuffleWithSeed([...dbProducts, ...allProducts], showcaseSeed);
+  }, [dbProducts, showcaseSeed]);
+
   // Filter products based on selected main + sub + earring type
   const filteredProducts = (() => {
-    const combinedProducts = [...dbProducts, ...allProducts];
+    const combinedProducts = shuffledCombinedProducts;
     if (activeCategory === 'ALL') return combinedProducts;
     let base = combinedProducts.filter(p => p.category === activeCategory);
     if (activeSubCategory !== 'ALL') {
@@ -2235,7 +2305,7 @@ export default function Home() {
             {categories.map((cat) => (
               <button
                 key={cat}
-                onClick={() => { setActiveCategory(cat); setActiveSubCategory('ALL'); }}
+                onClick={() => { setActiveCategory(cat); setActiveSubCategory('ALL'); setActiveEarringType('ALL'); setVisibleCount(24); }}
                 style={{
                   background: 'none',
                   border: 'none',
@@ -2295,7 +2365,7 @@ export default function Home() {
               {earringSubTypes.map((type) => (
                 <button
                   key={type}
-                  onClick={() => { setActiveEarringType(type); setVisibleCount(16); }}
+                  onClick={() => { setActiveEarringType(type); setVisibleCount(24); }}
                   style={{
                     background: activeEarringType === type ? 'var(--peacock-green)' : '#ffffff',
                     color: activeEarringType === type ? '#ffffff' : '#555555',
@@ -2322,7 +2392,7 @@ export default function Home() {
 
           {/* Product Grid Showcase */}
           <div className="product-grid">
-            {filteredProducts.map((product) => {
+            {filteredProducts.slice(0, visibleCount).map((product) => {
               const pricing = getProductPricing(product);
               const genderLabel = 
                 product.category === 'LADIES' ? 'Women' : 
@@ -2447,6 +2517,28 @@ export default function Home() {
               );
             })}
           </div>
+
+          {filteredProducts.length > visibleCount && (
+            <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', marginTop: '36px', gap: '10px' }}>
+              <button
+                type="button"
+                onClick={() => setVisibleCount(prev => prev + 12)}
+                className="btn-gold"
+                style={{
+                  cursor: 'pointer',
+                  padding: '14px 36px',
+                  fontSize: '12px',
+                  letterSpacing: '2px',
+                  textTransform: 'uppercase'
+                }}
+              >
+                More Designs
+              </button>
+              <span style={{ fontSize: '11px', color: 'var(--text-muted)', letterSpacing: '0.5px' }}>
+                Showing {Math.min(visibleCount, filteredProducts.length)} of {filteredProducts.length} designs
+              </span>
+            </div>
+          )}
 
           {filteredProducts.length === 0 && (
             <div className="custom-order-box">
