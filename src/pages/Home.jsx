@@ -5,7 +5,7 @@ import heic2any from 'heic2any';
 import { 
   Menu, X, Phone, MapPin, Clock, 
   ShieldCheck, Heart, Award, Share2,
-  ChevronLeft, ChevronRight
+  ChevronLeft, ChevronRight, Pencil, Trash2, Search
 } from 'lucide-react';
 
 
@@ -973,6 +973,94 @@ const fetchCustomProductsJson = async () => {
   return [];
 };
 
+const EMPTY_PRODUCT_OVERRIDES = { deletedIds: [], overrides: {} };
+
+// Shared helper to fetch overrides/deletions for built-in products bypassing cache
+const fetchProductOverridesJson = async () => {
+  try {
+    const { data: pubData } = supabase.storage
+      .from('payment_screenshots')
+      .getPublicUrl('product_overrides.json');
+    if (pubData?.publicUrl) {
+      const res = await fetch(`${pubData.publicUrl}?t=${Date.now()}`, { cache: 'no-store' });
+      if (res.ok) {
+        const parsed = await res.json();
+        return {
+          deletedIds: Array.isArray(parsed?.deletedIds) ? parsed.deletedIds : [],
+          overrides: parsed?.overrides && typeof parsed.overrides === 'object' ? parsed.overrides : {}
+        };
+      }
+    }
+  } catch (pubErr) {
+    console.warn("Public URL fetch for product_overrides.json failed:", pubErr);
+  }
+  try {
+    const { data: sData, error: sError } = await supabase.storage
+      .from('payment_screenshots')
+      .download('product_overrides.json');
+    if (!sError && sData) {
+      const sText = await sData.text();
+      const parsed = JSON.parse(sText || '{}');
+      return {
+        deletedIds: Array.isArray(parsed?.deletedIds) ? parsed.deletedIds : [],
+        overrides: parsed?.overrides && typeof parsed.overrides === 'object' ? parsed.overrides : {}
+      };
+    }
+  } catch {
+    // file does not exist yet
+  }
+  return { ...EMPTY_PRODUCT_OVERRIDES, deletedIds: [], overrides: {} };
+};
+
+const saveProductOverridesJson = async (data) => {
+  const payload = {
+    deletedIds: Array.isArray(data?.deletedIds) ? data.deletedIds : [],
+    overrides: data?.overrides && typeof data.overrides === 'object' ? data.overrides : {}
+  };
+  const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+  const { error } = await supabase.storage
+    .from('payment_screenshots')
+    .upload('product_overrides.json', blob, { upsert: true, cacheControl: '0', contentType: 'application/json' });
+  if (error) {
+    throw new Error('Failed to save product overrides: ' + error.message);
+  }
+  return payload;
+};
+
+const saveCustomProductsJson = async (products) => {
+  const blob = new Blob([JSON.stringify(products, null, 2)], { type: 'application/json' });
+  const { error } = await supabase.storage
+    .from('payment_screenshots')
+    .upload('custom_products.json', blob, { upsert: true, cacheControl: '0', contentType: 'application/json' });
+  if (error) {
+    console.warn("Could not sync to Supabase custom_products.json:", error);
+  }
+  return { error };
+};
+
+const convertHeicIfNeeded = async (file) => {
+  const fileNameLower = (file.name || '').toLowerCase();
+  const fileTypeLower = (file.type || '').toLowerCase();
+  const isHeicOrHeif = fileNameLower.endsWith('.heic') ||
+                       fileNameLower.endsWith('.heif') ||
+                       fileNameLower.endsWith('.heics') ||
+                       fileNameLower.endsWith('.heifs') ||
+                       fileTypeLower.includes('heic') ||
+                       fileTypeLower.includes('heif');
+  if (!isHeicOrHeif) return { file, converted: false };
+  const convertedBlob = await heic2any({
+    blob: file,
+    toType: 'image/jpeg',
+    quality: 0.85
+  });
+  const resultBlob = Array.isArray(convertedBlob) ? convertedBlob[0] : convertedBlob;
+  const newFileName = file.name.replace(/\.(heic|heif|heics|heifs)$/i, '.jpg');
+  return {
+    file: new File([resultBlob], newFileName, { type: 'image/jpeg' }),
+    converted: true
+  };
+};
+
 // IST calendar date key (YYYY-MM-DD) so the showcase rotates daily
 const getTodayDateKey = () => {
   try {
@@ -1038,7 +1126,28 @@ export default function Home() {
   const [isMenuOpen, setIsMenuOpen] = useState(false);
   const [lightboxProduct, setLightboxProduct] = useState(null);
   const [dbProducts, setDbProducts] = useState([]);
+  const [productOverrides, setProductOverrides] = useState({ deletedIds: [], overrides: {} });
   const [isExportingZip, setIsExportingZip] = useState(false);
+
+  // Admin Panel tabs & Manage Products state
+  const [adminTab, setAdminTab] = useState('RATES');
+  const [adminSearch, setAdminSearch] = useState('');
+  const [adminFilterCategory, setAdminFilterCategory] = useState('ALL');
+  const [adminFilterSubCategory, setAdminFilterSubCategory] = useState('ALL');
+  const [adminFilterEarringType, setAdminFilterEarringType] = useState('ALL');
+  const [adminFilterSource, setAdminFilterSource] = useState('ALL');
+  const [adminVisibleCount, setAdminVisibleCount] = useState(20);
+  const [editingProduct, setEditingProduct] = useState(null);
+  const [editTitle, setEditTitle] = useState('');
+  const [editCategory, setEditCategory] = useState('LADIES');
+  const [editSubCategory, setEditSubCategory] = useState('ALL');
+  const [editEarringType, setEditEarringType] = useState('ALL');
+  const [editWeight, setEditWeight] = useState('');
+  const [editPurity, setEditPurity] = useState('');
+  const [editImageFile, setEditImageFile] = useState(null);
+  const [isSavingEdit, setIsSavingEdit] = useState(false);
+  const [isConvertingEditHeic, setIsConvertingEditHeic] = useState(false);
+  const [deletingProductId, setDeletingProductId] = useState(null);
   
   const [deferredPrompt, setDeferredPrompt] = useState(null);
   const [isIosHelpOpen, setIsIosHelpOpen] = useState(false);
@@ -1373,36 +1482,31 @@ export default function Home() {
     const file = e.target.files[0];
     if (!file) return;
 
-    const fileNameLower = (file.name || '').toLowerCase();
-    const fileTypeLower = (file.type || '').toLowerCase();
-
-    const isHeicOrHeif = fileNameLower.endsWith('.heic') || 
-                         fileNameLower.endsWith('.heif') || 
-                         fileNameLower.endsWith('.heics') || 
-                         fileNameLower.endsWith('.heifs') || 
-                         fileTypeLower.includes('heic') || 
-                         fileTypeLower.includes('heif');
-
-    if (isHeicOrHeif) {
+    try {
       setIsConvertingHeic(true);
-      try {
-        const convertedBlob = await heic2any({
-          blob: file,
-          toType: 'image/jpeg',
-          quality: 0.85
-        });
-        const resultBlob = Array.isArray(convertedBlob) ? convertedBlob[0] : convertedBlob;
-        const newFileName = file.name.replace(/\.(heic|heif|heics|heifs)$/i, '.jpg');
-        const convertedFile = new File([resultBlob], newFileName, { type: 'image/jpeg' });
-        setUpImageFile(convertedFile);
-      } catch (err) {
-        console.error("HEIC/HEIF conversion error:", err);
-        alert("Could not convert HEIC/HEIF photo. Please select a JPG or PNG image.");
-      } finally {
-        setIsConvertingHeic(false);
-      }
-    } else {
-      setUpImageFile(file);
+      const { file: processedFile } = await convertHeicIfNeeded(file);
+      setUpImageFile(processedFile);
+    } catch (err) {
+      console.error("HEIC/HEIF conversion error:", err);
+      alert("Could not convert HEIC/HEIF photo. Please select a JPG or PNG image.");
+    } finally {
+      setIsConvertingHeic(false);
+    }
+  };
+
+  const handleEditFileChange = async (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+
+    try {
+      setIsConvertingEditHeic(true);
+      const { file: processedFile } = await convertHeicIfNeeded(file);
+      setEditImageFile(processedFile);
+    } catch (err) {
+      console.error("HEIC/HEIF conversion error:", err);
+      alert("Could not convert HEIC/HEIF photo. Please select a JPG or PNG image.");
+    } finally {
+      setIsConvertingEditHeic(false);
     }
   };
 
@@ -1474,6 +1578,14 @@ export default function Home() {
         }
       });
       setDbProducts(Array.from(mergedMap.values()));
+
+      // Fetch overrides/deletions for built-in catalog products
+      try {
+        const loadedOverrides = await fetchProductOverridesJson();
+        setProductOverrides(loadedOverrides);
+      } catch (ovErr) {
+        console.warn("Supabase product_overrides.json load bypassed:", ovErr);
+      }
     };
     fetchRatesAndProducts();
   }, []);
@@ -1612,19 +1724,8 @@ export default function Home() {
       // 3. Save product metadata directly in Supabase Storage custom_products.json
       try {
         const existingProducts = await fetchCustomProductsJson();
-
         const updatedProducts = [newProduct, ...existingProducts.filter(p => p.id !== newProduct.id)];
-        const jsonUploadBlob = new Blob([JSON.stringify(updatedProducts, null, 2)], { type: 'application/json' });
-
-        const { error: saveJsonErr } = await supabase.storage
-          .from('payment_screenshots')
-          .upload('custom_products.json', jsonUploadBlob, { upsert: true, cacheControl: '0', contentType: 'application/json' });
-
-        if (saveJsonErr) {
-          console.warn("Could not sync to Supabase custom_products.json:", saveJsonErr);
-        } else {
-          console.log("Product metadata synced to Supabase storage successfully.");
-        }
+        await saveCustomProductsJson(updatedProducts);
       } catch (jsonSaveErr) {
         console.warn("Supabase custom_products.json error:", jsonSaveErr);
       }
@@ -1660,6 +1761,192 @@ export default function Home() {
       alert("Error saving image to Supabase: " + err.message);
     } finally {
       setIsUploading(false);
+    }
+  };
+
+  const handleStartEdit = (product) => {
+    setEditingProduct(product);
+    setEditTitle(product.title || '');
+    setEditCategory(product.category && product.category !== 'ALL' ? product.category : 'LADIES');
+    setEditSubCategory((product.subCategory || product.sub_category || 'ALL').toUpperCase());
+    setEditEarringType((product.earringType || product.earring_type || 'ALL').toUpperCase());
+    setEditWeight(product.weight || '');
+    setEditPurity(product.purity || '');
+    setEditImageFile(null);
+  };
+
+  const handleCancelEdit = () => {
+    setEditingProduct(null);
+    setEditImageFile(null);
+  };
+
+  const handleSaveEditProduct = async (e) => {
+    e.preventDefault();
+    if (!editingProduct) return;
+    setIsSavingEdit(true);
+
+    try {
+      let imageUrl = editingProduct.url || editingProduct.image_url;
+
+      // Upload replacement image if admin selected one
+      if (editImageFile) {
+        const fileExt = (editImageFile.name || 'jpg').split('.').pop();
+        const cleanFileName = `product_${Date.now()}_${Math.random().toString(36).substring(2, 7)}.${fileExt}`;
+        const filePath = `products/${cleanFileName}`;
+        const { error: uploadError } = await supabase.storage
+          .from('payment_screenshots')
+          .upload(filePath, editImageFile, {
+            cacheControl: '3600',
+            upsert: true,
+            contentType: editImageFile.type || 'image/jpeg'
+          });
+        if (uploadError) {
+          throw new Error('Failed to upload replacement image: ' + uploadError.message);
+        }
+        const { data: publicUrlData } = supabase.storage
+          .from('payment_screenshots')
+          .getPublicUrl(filePath);
+        if (!publicUrlData?.publicUrl) {
+          throw new Error('Could not retrieve public URL for replacement image.');
+        }
+        imageUrl = publicUrlData.publicUrl;
+      }
+
+      const normalizedEarringType = editSubCategory === 'EARRINGS' ? editEarringType : 'ALL';
+      const updatedFields = {
+        title: editTitle.trim(),
+        category: editCategory,
+        subCategory: editSubCategory,
+        sub_category: editSubCategory,
+        earringType: normalizedEarringType,
+        earring_type: normalizedEarringType,
+        weight: editWeight.trim(),
+        purity: editPurity.trim(),
+        url: imageUrl,
+        image_url: imageUrl,
+        updated_at: new Date().toISOString()
+      };
+
+      if (editingProduct.isCustom) {
+        // Update uploaded product in custom_products.json
+        const existingCustom = await fetchCustomProductsJson();
+        const existsInJson = existingCustom.some(p => p.id === editingProduct.id);
+        const updatedCustom = existsInJson
+          ? existingCustom.map(p => (p.id === editingProduct.id ? { ...p, ...updatedFields, id: editingProduct.id } : p))
+          : [{ ...editingProduct, ...updatedFields, id: editingProduct.id }, ...existingCustom];
+        const { error: jsonErr } = await saveCustomProductsJson(updatedCustom);
+        if (jsonErr) {
+          throw new Error('Failed to update product catalog: ' + jsonErr.message);
+        }
+
+        // Also attempt Supabase table update if hardik_products exists
+        try {
+          await supabase.from('hardik_products').update({
+            title: updatedFields.title,
+            category: updatedFields.category,
+            sub_category: updatedFields.sub_category,
+            earring_type: updatedFields.earring_type,
+            weight: updatedFields.weight,
+            purity: updatedFields.purity,
+            image_url: updatedFields.image_url
+          }).eq('id', editingProduct.id);
+        } catch {
+          // Table may not exist
+        }
+
+        setDbProducts(prev => prev.map(p => (p.id === editingProduct.id ? { ...p, ...updatedFields, id: editingProduct.id } : p)));
+      } else {
+        // Persist override for built-in catalog product in product_overrides.json
+        const currentOverrides = await fetchProductOverridesJson();
+        const nextOverrides = {
+          deletedIds: currentOverrides.deletedIds.filter(id => id !== editingProduct.id),
+          overrides: {
+            ...currentOverrides.overrides,
+            [editingProduct.id]: {
+              title: updatedFields.title,
+              category: updatedFields.category,
+              subCategory: updatedFields.subCategory,
+              earringType: updatedFields.earringType,
+              weight: updatedFields.weight,
+              purity: updatedFields.purity,
+              url: updatedFields.url,
+              updated_at: updatedFields.updated_at
+            }
+          }
+        };
+        const saved = await saveProductOverridesJson(nextOverrides);
+        setProductOverrides(saved);
+      }
+
+      if (lightboxProduct?.id === editingProduct.id) {
+        setLightboxProduct(prev => ({ ...prev, ...updatedFields, id: editingProduct.id }));
+      }
+
+      alert('✅ Product updated successfully!');
+      setEditingProduct(null);
+      setEditImageFile(null);
+    } catch (err) {
+      console.error('Edit product error:', err);
+      alert('Error updating product: ' + err.message);
+    } finally {
+      setIsSavingEdit(false);
+    }
+  };
+
+  const handleDeleteProduct = async (product) => {
+    if (!product) return;
+    const confirmed = window.confirm(`Delete "${product.title || product.id}"?\n\nThis will remove it from the website showcase.`);
+    if (!confirmed) return;
+
+    setDeletingProductId(product.id);
+    try {
+      if (product.isCustom) {
+        const existingCustom = await fetchCustomProductsJson();
+        const nextCustom = existingCustom.filter(p => p.id !== product.id);
+        const { error: jsonErr } = await saveCustomProductsJson(nextCustom);
+        if (jsonErr) {
+          throw new Error('Failed to delete product from catalog: ' + jsonErr.message);
+        }
+
+        try {
+          await supabase.from('hardik_products').delete().eq('id', product.id);
+        } catch {
+          // Table may not exist
+        }
+
+        setDbProducts(prev => prev.filter(p => p.id !== product.id));
+      } else {
+        const currentOverrides = await fetchProductOverridesJson();
+        const nextDeletedIds = Array.from(new Set([...currentOverrides.deletedIds, product.id]));
+        const nextOverrideMap = { ...currentOverrides.overrides };
+        delete nextOverrideMap[product.id];
+        const saved = await saveProductOverridesJson({
+          deletedIds: nextDeletedIds,
+          overrides: nextOverrideMap
+        });
+        setProductOverrides(saved);
+      }
+
+      setLikedProducts(prev => {
+        if (!prev[product.id]) return prev;
+        const copy = { ...prev };
+        delete copy[product.id];
+        return copy;
+      });
+      if (editingProduct?.id === product.id) {
+        setEditingProduct(null);
+        setEditImageFile(null);
+      }
+      if (lightboxProduct?.id === product.id) {
+        setLightboxProduct(null);
+      }
+
+      alert('🗑️ Product deleted successfully!');
+    } catch (err) {
+      console.error('Delete product error:', err);
+      alert('Error deleting product: ' + err.message);
+    } finally {
+      setDeletingProductId(null);
     }
   };
 
@@ -1807,9 +2094,61 @@ export default function Home() {
   const todayDateKey = getTodayDateKey();
   const showcaseSeed = `${todayDateKey}-${goldRates.gold24k || 0}-${goldRates.gold22k || 0}-${goldRates.gold18k || 0}-${goldRates.silver || 0}-${goldRates.updated_at || goldRates.rateUpdatedNonce || ''}`;
 
+  const catalogProducts = useMemo(() => {
+    const deletedSet = new Set(productOverrides.deletedIds || []);
+    const overrideMap = productOverrides.overrides || {};
+    const seen = new Set();
+    const list = [];
+
+    const pushProduct = (p, isCustom) => {
+      if (!p || !p.id || seen.has(p.id) || deletedSet.has(p.id)) return;
+      seen.add(p.id);
+      const ov = !isCustom ? overrideMap[p.id] : null;
+      const merged = ov ? { ...p, ...ov, isEdited: true } : { ...p };
+      list.push({
+        ...merged,
+        isCustom,
+        subCategory: merged.subCategory || merged.sub_category || 'ALL',
+        earringType: merged.earringType || merged.earring_type || 'ALL',
+        url: merged.url || merged.image_url
+      });
+    };
+
+    dbProducts.forEach(p => pushProduct(p, true));
+    allProducts.forEach(p => pushProduct(p, false));
+    return list;
+  }, [dbProducts, productOverrides]);
+
+  const adminFilteredProducts = useMemo(() => {
+    const q = adminSearch.trim().toLowerCase();
+    return catalogProducts.filter(p => {
+      if (adminFilterSource === 'UPLOADED' && !p.isCustom) return false;
+      if (adminFilterSource === 'BUILTIN' && p.isCustom) return false;
+      if (adminFilterCategory !== 'ALL' && p.category !== adminFilterCategory) return false;
+      if (adminFilterCategory !== 'ALL' && adminFilterSubCategory !== 'ALL') {
+        let sub = (p.subCategory || p.sub_category || '').trim().toUpperCase();
+        if (!sub || sub === 'ALL') {
+          const titleUpper = (p.title || '').toUpperCase();
+          if (titleUpper.includes('BANGLE') || titleUpper.includes('GBN')) sub = 'BANGLES';
+          else if (titleUpper.includes('SHORT MANGALSUTRA') || titleUpper.includes('GMS')) sub = 'SHORT MANGALSUTRA';
+          else if (titleUpper.includes('LONG MANGALSUTRA') || titleUpper.includes('GGT')) sub = 'LONG MANGALSUTRA';
+        }
+        if (sub !== adminFilterSubCategory) return false;
+      }
+      if (adminFilterCategory === 'LADIES' && adminFilterSubCategory === 'EARRINGS' && adminFilterEarringType !== 'ALL') {
+        if ((p.earringType || '').toUpperCase() !== adminFilterEarringType) return false;
+      }
+      if (q) {
+        const hay = `${p.title || ''} ${p.id || ''} ${p.weight || ''} ${p.purity || ''} ${p.category || ''} ${p.subCategory || ''} ${p.earringType || ''}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [catalogProducts, adminSearch, adminFilterSource, adminFilterCategory, adminFilterSubCategory, adminFilterEarringType]);
+
   const shuffledCombinedProducts = useMemo(() => {
-    return shuffleWithSeed([...dbProducts, ...allProducts], showcaseSeed);
-  }, [dbProducts, showcaseSeed]);
+    return shuffleWithSeed(catalogProducts, showcaseSeed);
+  }, [catalogProducts, showcaseSeed]);
 
   // Filter products based on selected main + sub + earring type
   const filteredProducts = (() => {
@@ -3430,11 +3769,11 @@ export default function Home() {
                 borderBottom: '1px solid rgba(0,0,0,0.06)',
                 paddingBottom: '6px'
               }}>
-                Your Items ({[...dbProducts, ...allProducts].filter(p => likedProducts[p.id]).length})
+                Your Items ({catalogProducts.filter(p => likedProducts[p.id]).length})
               </h4>
 
               <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', maxHeight: '240px', overflowY: 'auto' }} className="hide-scrollbar">
-                {[...dbProducts, ...allProducts].filter(p => likedProducts[p.id]).map((product) => (
+                {catalogProducts.filter(p => likedProducts[p.id]).map((product) => (
                   <div 
                     key={product.id}
                     style={{
@@ -3517,7 +3856,7 @@ export default function Home() {
                   </div>
                 ))}
 
-                {[...dbProducts, ...allProducts].filter(p => likedProducts[p.id]).length === 0 && (
+                {catalogProducts.filter(p => likedProducts[p.id]).length === 0 && (
                   <p style={{ margin: '20px 0', fontSize: '11px', color: '#999', textAlign: 'center' }}>
                     Your wishlist is empty.
                   </p>
@@ -3532,10 +3871,17 @@ export default function Home() {
       {/* 9. Admin Panel Modal Overlay */}
       {isAdminOpen && (
         <div className="admin-modal-overlay">
-          <div className="admin-modal-content hide-scrollbar">
+          <div
+            className="admin-modal-content hide-scrollbar"
+            style={{
+              maxWidth: isAuthed && adminTab === 'MANAGE' ? '640px' : '460px',
+              width: 'calc(100% - 24px)',
+              padding: '24px'
+            }}
+          >
             <button 
               className="admin-modal-close" 
-              onClick={() => setIsAdminOpen(false)}
+              onClick={() => { setIsAdminOpen(false); handleCancelEdit(); }}
               aria-label="Close Admin Panel"
             >
               <X className="icon-md" />
@@ -3562,6 +3908,46 @@ export default function Home() {
             ) : (
               /* Live Rates Dashboard Screen */
               <>
+                {/* Admin Navigation Tabs */}
+                <div style={{
+                  display: 'flex',
+                  gap: '6px',
+                  background: '#ffffff',
+                  border: '1px solid var(--royal-gold-border)',
+                  borderRadius: '8px',
+                  padding: '4px',
+                  marginBottom: '20px'
+                }}>
+                  {[
+                    { key: 'RATES', label: 'LIVE RATES' },
+                    { key: 'UPLOAD', label: 'UPLOAD' },
+                    { key: 'MANAGE', label: `MANAGE (${catalogProducts.length})` }
+                  ].map(tab => (
+                    <button
+                      key={tab.key}
+                      type="button"
+                      onClick={() => { setAdminTab(tab.key); if (tab.key !== 'MANAGE') handleCancelEdit(); }}
+                      style={{
+                        flex: 1,
+                        padding: '9px 6px',
+                        border: 'none',
+                        borderRadius: '6px',
+                        fontSize: '10px',
+                        fontWeight: '700',
+                        letterSpacing: '0.8px',
+                        cursor: 'pointer',
+                        textTransform: 'uppercase',
+                        transition: 'all 0.2s ease',
+                        background: adminTab === tab.key ? 'var(--royal-gold)' : 'transparent',
+                        color: adminTab === tab.key ? '#ffffff' : 'var(--text-muted)'
+                      }}
+                    >
+                      {tab.label}
+                    </button>
+                  ))}
+                </div>
+
+                {adminTab === 'RATES' && (
                 <form onSubmit={handleSaveRates}>
                   <h3 className="admin-form-title">LIVE RATES DASHBOARD</h3>
                 
@@ -3619,19 +4005,18 @@ export default function Home() {
                     onChange={(e) => setTempHide24k(e.target.checked)}
                     style={{ width: '18px', height: '18px', cursor: 'pointer', accentColor: 'var(--royal-gold)' }}
                   />
-                  <label htmlFor="hide24kCheck" style={{ color: '#ffffff', fontSize: '13px', cursor: 'pointer', userSelect: 'none' }}>
+                  <label htmlFor="hide24kCheck" style={{ color: 'var(--text-dark)', fontSize: '13px', cursor: 'pointer', userSelect: 'none' }}>
                     Hide 24K Gold Rate from public display (Ticker & Live Rates Card)
                   </label>
                 </div>
 
                 <button type="submit" className="admin-submit-btn">PUBLISH LIVE RATES PUBLICLY</button>
-                <p style={{ fontSize: '10px', color: 'var(--text-muted)', marginTop: '12px', textAlign: 'center', lineHeight: '1.4' }}>
-                  
-                </p>
               </form>
+                )}
 
-              <form onSubmit={handleUploadProduct} style={{ marginTop: '24px', paddingTop: '24px', borderTop: '1px dashed var(--royal-gold)' }}>
-                <h4 style={{ color: 'white', marginBottom: '16px', fontSize: '14px', letterSpacing: '2px', textAlign: 'center' }}>UPLOAD NEW PRODUCT</h4>
+                {adminTab === 'UPLOAD' && (
+              <form onSubmit={handleUploadProduct}>
+                <h3 className="admin-form-title">UPLOAD NEW PRODUCT</h3>
                 <div className="admin-form-group">
                   <label className="admin-form-label">Product Title</label>
                   <input type="text" className="admin-form-input" required value={upTitle} onChange={e => setUpTitle(e.target.value)} placeholder="e.g. 22K Gold Antique Bangle" />
@@ -3694,24 +4079,434 @@ export default function Home() {
                     ) : (
                       <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '10px' }}>
                         <div style={{ fontSize: '24px', color: 'var(--royal-gold)' }}>📸</div>
-                        <span style={{ fontSize: '12px', color: '#ccc' }}>Tap to select product image</span>
+                        <span style={{ fontSize: '12px', color: 'var(--text-muted)' }}>Tap to select product image (JPG, PNG, HEIC)</span>
                       </div>
                     )}
                   </label>
                 </div>
-                <button type="submit" disabled={isUploading} className="admin-submit-btn" style={{ background: 'var(--royal-gold)', color: 'var(--rich-black)' }}>
+                <button type="submit" disabled={isUploading} className="admin-submit-btn">
                   {isUploading ? 'UPLOADING...' : 'UPLOAD PRODUCT'}
                 </button>
               </form>
+                )}
 
-              <div style={{ marginTop: '24px', paddingTop: '24px', borderTop: '1px dashed var(--royal-gold)', textAlign: 'center' }}>
-                <h4 style={{ color: 'white', marginBottom: '12px', fontSize: '14px', letterSpacing: '2px' }}>EXPORT PRODUCT CATALOG</h4>
+                {adminTab === 'MANAGE' && (
+                  <div>
+                    <h3 className="admin-form-title" style={{ marginBottom: '14px' }}>
+                      {editingProduct ? 'EDIT PRODUCT' : 'MANAGE PRODUCTS'}
+                    </h3>
+
+                    {editingProduct ? (
+                      <form onSubmit={handleSaveEditProduct} style={{
+                        background: '#ffffff',
+                        border: '1px solid var(--royal-gold-border)',
+                        borderRadius: '10px',
+                        padding: '16px'
+                      }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '12px', marginBottom: '16px', paddingBottom: '12px', borderBottom: '1px solid rgba(212, 138, 148, 0.2)' }}>
+                          <img
+                            src={editImageFile ? URL.createObjectURL(editImageFile) : editingProduct.url}
+                            alt={editingProduct.title}
+                            style={{ width: '60px', height: '60px', objectFit: 'cover', borderRadius: '8px', border: '1px solid var(--royal-gold-border)', flexShrink: 0 }}
+                          />
+                          <div style={{ minWidth: 0, flex: 1 }}>
+                            <div style={{ fontSize: '12px', fontWeight: '700', color: 'var(--text-dark)', wordBreak: 'break-word' }}>
+                              {editingProduct.title}
+                            </div>
+                            <div style={{ fontSize: '10px', color: 'var(--text-muted)', marginTop: '3px' }}>
+                              ID: {editingProduct.id} • {editingProduct.isCustom ? 'Uploaded' : 'Built-in'}
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="admin-form-group">
+                          <label className="admin-form-label">Product Title</label>
+                          <input
+                            type="text"
+                            className="admin-form-input"
+                            required
+                            value={editTitle}
+                            onChange={(e) => setEditTitle(e.target.value)}
+                          />
+                        </div>
+
+                        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
+                          <div className="admin-form-group">
+                            <label className="admin-form-label">Category</label>
+                            <select
+                              className="admin-form-input"
+                              value={editCategory}
+                              onChange={(e) => {
+                                setEditCategory(e.target.value);
+                                setEditSubCategory('ALL');
+                                setEditEarringType('ALL');
+                              }}
+                            >
+                              {categories.filter(c => c !== 'ALL').map(c => (
+                                <option key={c} value={c}>{c}</option>
+                              ))}
+                            </select>
+                          </div>
+                          <div className="admin-form-group">
+                            <label className="admin-form-label">Sub Category</label>
+                            <select
+                              className="admin-form-input"
+                              value={editSubCategory}
+                              onChange={(e) => {
+                                setEditSubCategory(e.target.value);
+                                if (e.target.value !== 'EARRINGS') setEditEarringType('ALL');
+                              }}
+                            >
+                              {(subCategories[editCategory] || ['ALL']).map(s => (
+                                <option key={s} value={s}>{s}</option>
+                              ))}
+                            </select>
+                          </div>
+                        </div>
+
+                        {editCategory === 'LADIES' && editSubCategory === 'EARRINGS' && (
+                          <div className="admin-form-group">
+                            <label className="admin-form-label">Earring Type</label>
+                            <select
+                              className="admin-form-input"
+                              value={editEarringType}
+                              onChange={(e) => setEditEarringType(e.target.value)}
+                            >
+                              {earringSubTypes.map(t => (
+                                <option key={t} value={t}>{t}</option>
+                              ))}
+                            </select>
+                          </div>
+                        )}
+
+                        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
+                          <div className="admin-form-group">
+                            <label className="admin-form-label">Weight</label>
+                            <input
+                              type="text"
+                              className="admin-form-input"
+                              value={editWeight}
+                              onChange={(e) => setEditWeight(e.target.value)}
+                              placeholder="e.g. 15.5 Grams"
+                            />
+                          </div>
+                          <div className="admin-form-group">
+                            <label className="admin-form-label">Purity</label>
+                            <input
+                              type="text"
+                              list="edit-purity-options"
+                              className="admin-form-input"
+                              value={editPurity}
+                              onChange={(e) => setEditPurity(e.target.value)}
+                              placeholder="e.g. 22K Hallmarked Gold"
+                            />
+                            <datalist id="edit-purity-options">
+                              <option value="24K Hallmarked Gold" />
+                              <option value="22K Hallmarked Gold" />
+                              <option value="18K Hallmarked Gold" />
+                              <option value="92.5 Sterling Silver" />
+                            </datalist>
+                          </div>
+                        </div>
+
+                        <div className="admin-form-group">
+                          <label className="admin-form-label">Replace Image (Optional)</label>
+                          <label style={{
+                            display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px',
+                            border: '1.5px dashed rgba(212, 138, 148, 0.5)', borderRadius: '8px',
+                            padding: '12px', cursor: 'pointer', background: 'rgba(212, 138, 148, 0.05)',
+                            fontSize: '11px', color: 'var(--text-muted)'
+                          }}>
+                            <input
+                              type="file"
+                              accept="image/*,.heic,.heif,image/heic,image/heif"
+                              style={{ display: 'none' }}
+                              onChange={handleEditFileChange}
+                            />
+                            {isConvertingEditHeic
+                              ? 'Converting HEIC photo...'
+                              : editImageFile
+                                ? `Selected: ${editImageFile.name}`
+                                : 'Tap to choose a new image (JPG, PNG, HEIC)'}
+                          </label>
+                        </div>
+
+                        <div style={{ display: 'flex', gap: '10px', marginTop: '8px' }}>
+                          <button
+                            type="button"
+                            onClick={handleCancelEdit}
+                            disabled={isSavingEdit}
+                            style={{
+                              flex: 1,
+                              padding: '12px',
+                              borderRadius: '4px',
+                              border: '1px solid var(--royal-gold-border)',
+                              background: '#ffffff',
+                              color: 'var(--text-muted)',
+                              fontWeight: '700',
+                              fontSize: '11px',
+                              letterSpacing: '1px',
+                              cursor: 'pointer',
+                              textTransform: 'uppercase'
+                            }}
+                          >
+                            Cancel
+                          </button>
+                          <button
+                            type="submit"
+                            disabled={isSavingEdit || isConvertingEditHeic}
+                            className="admin-submit-btn"
+                            style={{ flex: 2, marginTop: 0 }}
+                          >
+                            {isSavingEdit ? 'SAVING...' : 'SAVE CHANGES'}
+                          </button>
+                        </div>
+                      </form>
+                    ) : (
+                      <>
+                        {/* Filters */}
+                        <div style={{
+                          background: '#ffffff',
+                          border: '1px solid var(--royal-gold-border)',
+                          borderRadius: '10px',
+                          padding: '12px',
+                          marginBottom: '14px',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: '10px'
+                        }}>
+                          <div style={{ position: 'relative' }}>
+                            <Search size={14} style={{ position: 'absolute', left: '10px', top: '50%', transform: 'translateY(-50%)', color: 'var(--text-muted)' }} />
+                            <input
+                              type="text"
+                              className="admin-form-input"
+                              value={adminSearch}
+                              onChange={(e) => { setAdminSearch(e.target.value); setAdminVisibleCount(20); }}
+                              placeholder="Search by title, ID, weight, or purity..."
+                              style={{ paddingLeft: '32px', fontSize: '12px', paddingTop: '8px', paddingBottom: '8px' }}
+                            />
+                          </div>
+
+                          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' }}>
+                            <select
+                              className="admin-form-input"
+                              value={adminFilterCategory}
+                              onChange={(e) => {
+                                setAdminFilterCategory(e.target.value);
+                                setAdminFilterSubCategory('ALL');
+                                setAdminFilterEarringType('ALL');
+                                setAdminVisibleCount(20);
+                              }}
+                              style={{ fontSize: '11px', padding: '7px 10px' }}
+                            >
+                              {categories.map(c => (
+                                <option key={c} value={c}>{c === 'ALL' ? 'All Categories' : c}</option>
+                              ))}
+                            </select>
+
+                            <select
+                              className="admin-form-input"
+                              value={adminFilterSubCategory}
+                              disabled={adminFilterCategory === 'ALL' || !subCategories[adminFilterCategory] || subCategories[adminFilterCategory].length <= 1}
+                              onChange={(e) => {
+                                setAdminFilterSubCategory(e.target.value);
+                                setAdminFilterEarringType('ALL');
+                                setAdminVisibleCount(20);
+                              }}
+                              style={{ fontSize: '11px', padding: '7px 10px' }}
+                            >
+                              {(adminFilterCategory !== 'ALL' && subCategories[adminFilterCategory] ? subCategories[adminFilterCategory] : ['ALL']).map(s => (
+                                <option key={s} value={s}>{s === 'ALL' ? 'All Sub-categories' : s}</option>
+                              ))}
+                            </select>
+                          </div>
+
+                          <div style={{ display: 'grid', gridTemplateColumns: adminFilterCategory === 'LADIES' && adminFilterSubCategory === 'EARRINGS' ? '1fr 1fr' : '1fr', gap: '8px' }}>
+                            {adminFilterCategory === 'LADIES' && adminFilterSubCategory === 'EARRINGS' && (
+                              <select
+                                className="admin-form-input"
+                                value={adminFilterEarringType}
+                                onChange={(e) => { setAdminFilterEarringType(e.target.value); setAdminVisibleCount(20); }}
+                                style={{ fontSize: '11px', padding: '7px 10px' }}
+                              >
+                                {earringSubTypes.map(t => (
+                                  <option key={t} value={t}>{t === 'ALL' ? 'All Earring Types' : t}</option>
+                                ))}
+                              </select>
+                            )}
+
+                            <select
+                              className="admin-form-input"
+                              value={adminFilterSource}
+                              onChange={(e) => { setAdminFilterSource(e.target.value); setAdminVisibleCount(20); }}
+                              style={{ fontSize: '11px', padding: '7px 10px' }}
+                            >
+                              <option value="ALL">All Sources (Uploaded + Built-in)</option>
+                              <option value="UPLOADED">Uploaded Only ({catalogProducts.filter(p => p.isCustom).length})</option>
+                              <option value="BUILTIN">Built-in Only ({catalogProducts.filter(p => !p.isCustom).length})</option>
+                            </select>
+                          </div>
+
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '11px', color: 'var(--text-muted)' }}>
+                            <span>Showing {Math.min(adminVisibleCount, adminFilteredProducts.length)} of {adminFilteredProducts.length} products</span>
+                            {(adminSearch || adminFilterCategory !== 'ALL' || adminFilterSubCategory !== 'ALL' || adminFilterEarringType !== 'ALL' || adminFilterSource !== 'ALL') && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setAdminSearch('');
+                                  setAdminFilterCategory('ALL');
+                                  setAdminFilterSubCategory('ALL');
+                                  setAdminFilterEarringType('ALL');
+                                  setAdminFilterSource('ALL');
+                                  setAdminVisibleCount(20);
+                                }}
+                                style={{
+                                  background: 'none',
+                                  border: 'none',
+                                  color: 'var(--royal-gold-hover)',
+                                  fontWeight: '700',
+                                  fontSize: '11px',
+                                  cursor: 'pointer',
+                                  padding: 0,
+                                  textDecoration: 'underline'
+                                }}
+                              >
+                                Reset Filters
+                              </button>
+                            )}
+                          </div>
+                        </div>
+
+                        {/* Filtered Product List */}
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: '10px', maxHeight: '360px', overflowY: 'auto', paddingRight: '2px' }} className="hide-scrollbar">
+                          {adminFilteredProducts.slice(0, adminVisibleCount).map(product => (
+                            <div
+                              key={product.id}
+                              style={{
+                                display: 'flex',
+                                alignItems: 'center',
+                                gap: '10px',
+                                background: '#ffffff',
+                                border: '1px solid rgba(212, 138, 148, 0.25)',
+                                borderRadius: '8px',
+                                padding: '8px 10px'
+                              }}
+                            >
+                              <img
+                                src={product.url}
+                                alt={product.title}
+                                loading="lazy"
+                                style={{ width: '50px', height: '50px', objectFit: 'cover', borderRadius: '6px', flexShrink: 0, border: '1px solid rgba(0,0,0,0.06)' }}
+                              />
+                              <div style={{ flex: 1, minWidth: 0 }}>
+                                <div style={{
+                                  fontSize: '12px',
+                                  fontWeight: '700',
+                                  color: 'var(--text-dark)',
+                                  whiteSpace: 'nowrap',
+                                  overflow: 'hidden',
+                                  textOverflow: 'ellipsis'
+                                }}>
+                                  {product.title}
+                                </div>
+                                <div style={{ fontSize: '10px', color: 'var(--text-muted)', marginTop: '2px' }}>
+                                  {product.category}
+                                  {product.subCategory && product.subCategory !== 'ALL' ? ` • ${product.subCategory}` : ''}
+                                  {product.earringType && product.earringType !== 'ALL' ? ` • ${product.earringType}` : ''}
+                                </div>
+                                <div style={{ display: 'flex', gap: '6px', alignItems: 'center', marginTop: '4px', flexWrap: 'wrap' }}>
+                                  {product.weight && (
+                                    <span style={{ fontSize: '9px', background: 'rgba(212, 138, 148, 0.12)', color: 'var(--royal-gold-hover)', padding: '2px 6px', borderRadius: '10px', fontWeight: '600' }}>
+                                      {product.weight}
+                                    </span>
+                                  )}
+                                  <span style={{
+                                    fontSize: '9px',
+                                    background: product.isCustom ? 'rgba(37, 99, 235, 0.1)' : 'rgba(71, 85, 105, 0.1)',
+                                    color: product.isCustom ? '#1d4ed8' : '#475569',
+                                    padding: '2px 6px',
+                                    borderRadius: '10px',
+                                    fontWeight: '600'
+                                  }}>
+                                    {product.isCustom ? 'Uploaded' : product.isEdited ? 'Edited' : 'Built-in'}
+                                  </span>
+                                </div>
+                              </div>
+                              <div style={{ display: 'flex', gap: '6px', flexShrink: 0 }}>
+                                <button
+                                  type="button"
+                                  onClick={() => handleStartEdit(product)}
+                                  title="Edit Product"
+                                  style={{
+                                    width: '32px',
+                                    height: '32px',
+                                    borderRadius: '6px',
+                                    border: '1px solid var(--royal-gold-border)',
+                                    background: '#fff8f9',
+                                    color: 'var(--royal-gold-hover)',
+                                    display: 'flex',
+                                    alignItems: 'center',
+                                    justifyContent: 'center',
+                                    cursor: 'pointer'
+                                  }}
+                                >
+                                  <Pencil size={14} />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeleteProduct(product)}
+                                  disabled={deletingProductId === product.id}
+                                  title="Delete Product"
+                                  style={{
+                                    width: '32px',
+                                    height: '32px',
+                                    borderRadius: '6px',
+                                    border: '1px solid rgba(239, 68, 68, 0.35)',
+                                    background: 'rgba(239, 68, 68, 0.08)',
+                                    color: '#dc2626',
+                                    display: 'flex',
+                                    alignItems: 'center',
+                                    justifyContent: 'center',
+                                    cursor: deletingProductId === product.id ? 'wait' : 'pointer',
+                                    opacity: deletingProductId === product.id ? 0.5 : 1
+                                  }}
+                                >
+                                  <Trash2 size={14} />
+                                </button>
+                              </div>
+                            </div>
+                          ))}
+
+                          {adminFilteredProducts.length === 0 && (
+                            <div style={{ padding: '24px 12px', textAlign: 'center', fontSize: '12px', color: 'var(--text-muted)', background: '#ffffff', borderRadius: '8px', border: '1px dashed var(--royal-gold-border)' }}>
+                              No products match your current filters.
+                            </div>
+                          )}
+                        </div>
+
+                        {adminFilteredProducts.length > adminVisibleCount && (
+                          <button
+                            type="button"
+                            onClick={() => setAdminVisibleCount(prev => prev + 20)}
+                            className="admin-submit-btn"
+                            style={{ background: '#ffffff', color: 'var(--royal-gold-hover)', border: '1px solid var(--royal-gold-border)', marginTop: '12px' }}
+                          >
+                            Load More ({adminFilteredProducts.length - adminVisibleCount} remaining)
+                          </button>
+                        )}
+                      </>
+                    )}
+                  </div>
+                )}
+
+              <div style={{ marginTop: '24px', paddingTop: '20px', borderTop: '1px dashed var(--royal-gold)', textAlign: 'center' }}>
+                <h4 style={{ color: 'var(--peacock-green)', marginBottom: '10px', fontSize: '12px', letterSpacing: '1.5px' }}>EXPORT PRODUCT CATALOG</h4>
                 <button 
                   type="button" 
                   onClick={handleExportProductsZip} 
                   disabled={isExportingZip}
                   className="admin-submit-btn"
-                  style={{ background: '#2563eb', color: '#ffffff', fontWeight: 'bold' }}
+                  style={{ background: '#2563eb', color: '#ffffff', fontWeight: 'bold', marginTop: 0 }}
                 >
                   {isExportingZip ? 'PACKING ZIP...' : '📦 EXPORT ALL PRODUCTS (.ZIP)'}
                 </button>
@@ -3720,13 +4515,13 @@ export default function Home() {
                 </p>
               </div>
 
-              <div style={{ marginTop: '24px', paddingTop: '24px', borderTop: '1px dashed var(--royal-gold)', textAlign: 'center' }}>
-                  <h4 style={{ color: 'white', marginBottom: '12px', fontSize: '14px', letterSpacing: '2px' }}>HARVEST SCHEME SETTINGS</h4>
+              <div style={{ marginTop: '20px', paddingTop: '20px', borderTop: '1px dashed var(--royal-gold)', textAlign: 'center' }}>
+                  <h4 style={{ color: 'var(--peacock-green)', marginBottom: '10px', fontSize: '12px', letterSpacing: '1.5px' }}>HARVEST SCHEME SETTINGS</h4>
                   <button 
                     type="button" 
                     onClick={() => window.location.href = '/admin'} 
                     className="admin-submit-btn"
-                    style={{ background: 'var(--royal-gold)', color: 'var(--rich-black)', fontWeight: 'bold' }}
+                    style={{ background: 'var(--royal-gold)', color: '#ffffff', fontWeight: 'bold', marginTop: 0 }}
                   >
                     OPEN HARVEST ADMIN PANEL
                   </button>
@@ -3737,10 +4532,11 @@ export default function Home() {
 
                 <button 
                   type="button" 
-                  onClick={handleAdminLogout} 
+                  onClick={() => { handleAdminLogout(); handleCancelEdit(); }} 
                   className="admin-submit-btn"
-                  style={{ background: 'transparent', border: '1px solid var(--royal-gold)', color: 'var(--royal-gold)', marginTop: '24px' }}
+                  style={{ background: 'transparent', border: '1px solid var(--royal-gold)', color: 'var(--royal-gold)', marginTop: '16px' }}
                 >
+                  LOGOUT
                 </button>
               </>
             )}
