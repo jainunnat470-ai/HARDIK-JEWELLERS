@@ -826,7 +826,7 @@ const gentsRingImages = [
 ];
 
 const silverImages = [
-  { id: 'silver-shb1', url: '/assets/silver_heart_bangles.jpg', title: 'Pure Silver Heart Kada Bangle Pair', category: 'SILVER COLLECTION', subCategory: 'SILVER BRACELETS', purity: '92.5 Sterling Silver' }
+  { id: 'silver-shb1', url: '/assets/silver_heart_bangles.jpg', title: 'Pure Silver Heart Kada Bangle Pair', category: 'SILVER COLLECTION', subCategory: 'LADIES BRACELET', purity: '92.5 Sterling Silver' }
 ];
 
 
@@ -839,7 +839,16 @@ const subCategories = {
   'GENTS': ['ALL', 'RINGS', 'CHAINS', 'BRACELETS', 'LOCKETS'],
   'LADIES': ['ALL', 'BANGLES', 'SHORT MANGALSUTRA', 'LONG MANGALSUTRA', 'RINGS', 'NECKLACES', 'BRACELETS', 'EARRINGS'],
   'WEDDING SET': ['ALL'],
-  'SILVER COLLECTION': ['ALL', 'SILVER CHAIN', 'SILVER BRACELETS', 'PAYAL', 'CHALLA', 'SILVER UTENSILS']
+  'SILVER COLLECTION': ['ALL', 'SILVER CHAIN', 'LADIES BRACELET', 'GENTS BRACELET', 'PAYAL', 'CHALLA', 'SILVER UTENSILS']
+};
+
+// Map legacy subcategory names so older uploaded items remain visible under renamed tabs
+const normalizeSubCategory = (category, rawSub) => {
+  const sub = (rawSub || '').trim().toUpperCase();
+  if (category === 'SILVER COLLECTION' && (sub === 'SILVER BRACELETS' || sub === 'SILVER BRACELET')) {
+    return 'LADIES BRACELET';
+  }
+  return sub || 'ALL';
 };
 
 // Earring types â€” shown as a 3rd level when LADIES > EARRINGS is selected
@@ -1768,7 +1777,7 @@ export default function Home() {
     setEditingProduct(product);
     setEditTitle(product.title || '');
     setEditCategory(product.category && product.category !== 'ALL' ? product.category : 'LADIES');
-    setEditSubCategory((product.subCategory || product.sub_category || 'ALL').toUpperCase());
+    setEditSubCategory(normalizeSubCategory(product.category, product.subCategory || product.sub_category));
     setEditEarringType((product.earringType || product.earring_type || 'ALL').toUpperCase());
     setEditWeight(product.weight || '');
     setEditPurity(product.purity || '');
@@ -2108,7 +2117,7 @@ export default function Home() {
       list.push({
         ...merged,
         isCustom,
-        subCategory: merged.subCategory || merged.sub_category || 'ALL',
+        subCategory: normalizeSubCategory(merged.category, merged.subCategory || merged.sub_category),
         earringType: merged.earringType || merged.earring_type || 'ALL',
         url: merged.url || merged.image_url
       });
@@ -2126,7 +2135,7 @@ export default function Home() {
       if (adminFilterSource === 'BUILTIN' && p.isCustom) return false;
       if (adminFilterCategory !== 'ALL' && p.category !== adminFilterCategory) return false;
       if (adminFilterCategory !== 'ALL' && adminFilterSubCategory !== 'ALL') {
-        let sub = (p.subCategory || p.sub_category || '').trim().toUpperCase();
+        let sub = normalizeSubCategory(p.category, p.subCategory || p.sub_category);
         if (!sub || sub === 'ALL') {
           const titleUpper = (p.title || '').toUpperCase();
           if (titleUpper.includes('BANGLE') || titleUpper.includes('GBN')) sub = 'BANGLES';
@@ -2157,7 +2166,7 @@ export default function Home() {
     let base = combinedProducts.filter(p => p.category === activeCategory);
     if (activeSubCategory !== 'ALL') {
       base = base.filter(p => {
-        let sub = (p.subCategory || p.sub_category || '').trim().toUpperCase();
+        let sub = normalizeSubCategory(p.category, p.subCategory || p.sub_category);
         if (!sub || sub === 'ALL') {
           const titleUpper = (p.title || '').toUpperCase();
           if (titleUpper.includes('BANGLE') || titleUpper.includes('GBN')) {
@@ -2886,7 +2895,7 @@ export default function Home() {
               </span>
               <p className="custom-order-desc">
                 {activeCategory === 'SILVER COLLECTION'
-                  ? 'Our Silver Collection is launching soon! Visit our ULHASNAGAR showroom or WhatsApp us to enquire about Silver Chain, Bracelets, Payal, Challa and Silver Utensils.'
+                  ? 'Our Silver Collection is launching soon! Visit our ULHASNAGAR showroom or WhatsApp us to enquire about Silver Chain, Ladies Bracelet, Gents Bracelet, Payal, Challa and Silver Utensils.'
                   : `We craft bespoke handcrafted pieces matching your specifications for ${activeSubCategory !== 'ALL' ? activeSubCategory : activeCategory}. Please contact our ULHASNAGAR showroom on WhatsApp to design your dream piece.`
                 }
               </p>
@@ -3017,7 +3026,7 @@ export default function Home() {
                   <div className="info-card-text">
                     <h4 className="info-card-label">Phone & Inquiries</h4>
                     <a href="tel:+919892911531" className="info-card-phone-link">
-                      07776977700
+                      +91 98929 11531
                     </a>
                     <a href="https://wa.me/919892911531?text=Hello%20HARDIK%20Jewellers,%20I%20have%20an%20inquiry%20regarding%20your%20collections." className="whatsapp-link" target="_blank" rel="noreferrer">
                       CONNECT ON WHATSAPP &rarr;
@@ -3048,7 +3057,9 @@ export default function Home() {
                 };
                 const existing = JSON.parse(localStorage.getItem('HARDIK_inquiries') || '[]');
                 localStorage.setItem('HARDIK_inquiries', JSON.stringify([inquiry, ...existing]));
-                alert("Thank you! Our ULHASNAGAR showroom representative will reach out to you shortly."); 
+                const waText = `Hello HARDIK Jewellers,%0A%0A*New Inquiry*%0AName: ${encodeURIComponent(inquiry.name || '')}%0APhone: ${encodeURIComponent(inquiry.phone || '')}%0ACategory: ${encodeURIComponent(inquiry.category || '')}${inquiry.message ? `%0AMessage: ${encodeURIComponent(inquiry.message)}` : ''}`;
+                window.open(`https://wa.me/919892911531?text=${waText}`, '_blank', 'noopener,noreferrer');
+                alert("Thank you! Opening WhatsApp to send your inquiry to Hardik Jewellers (+91 98929 11531)."); 
                 e.target.reset();
               }} className="contact-form">
                 <div className="form-row">
@@ -3103,7 +3114,8 @@ export default function Home() {
                     </optgroup>
                     <optgroup label="Silver Collection">
                       <option>Silver Chain</option>
-                      <option>Silver Bracelets</option>
+                      <option>Silver Ladies Bracelet</option>
+                      <option>Silver Gents Bracelet</option>
                       <option>Payal</option>
                       <option>Challa</option>
                       <option>Silver Utensils</option>
